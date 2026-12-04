@@ -24,7 +24,12 @@ from pydantic import BaseModel, Field
 
 class SkillAnalysis(BaseModel):
     name: str
-    status: Literal["confirmed", "unverified", "recommended"]
+    status: Literal[
+        "listed",
+        "evidenced",
+        "unverified",
+        "recommended"
+    ]
     evidence: str
 
 class PositionRecommendation(BaseModel):
