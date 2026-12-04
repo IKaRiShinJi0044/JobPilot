@@ -1,7 +1,23 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
+
+# Environment
 .env
+.env.*
+!.env.example
+
+# IDE
 .idea/
+
+# Local data
 data/
+*.db
+*.sqlite3
+
+# Test cache
 .pytest_cache/
+
+# Private prompts
+backend/prompts/
