@@ -21,3 +21,6 @@ data/
 
 # Private prompts
 backend/prompts/
+
+# 本地 Embedding 模型文件
+models/
