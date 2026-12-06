@@ -1,13 +1,11 @@
-
 import os
 import json
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from backend.prompts.resume_analysis import RESUME_ANALYSIS_SYSTEM_PROMPT
+from backend.prompts.prompt_manager import get_prompt
 from backend.schemas.resume import ResumeAnalysis
-
 
 # 加载项目根目录中的 .env
 load_dotenv()
@@ -34,7 +32,7 @@ def chat_with_ai(prompt: str) -> str:
         messages=[
             {
                 "role": "system",
-                "content": RESUME_ANALYSIS_SYSTEM_PROMPT
+                "content": get_prompt("resume_analysis")
             },
             {
                 "role": "user",
@@ -51,20 +49,22 @@ def chat_with_ai(prompt: str) -> str:
 
     return response.choices[0].message.content or ""
 
-
 def analyze_resume(resume_text: str) -> ResumeAnalysis:
     """分析简历，并返回经过 Pydantic 校验的结构化结果。"""
+
+    if not resume_text or not resume_text.strip():
+        raise ValueError("简历内容不能为空")
 
     response = client.chat.completions.create(
         model="deepseek-flash",
         messages=[
             {
                 "role": "system",
-                "content": RESUME_ANALYSIS_SYSTEM_PROMPT
+                "content": get_prompt("resume_analysis")
             },
             {
                 "role": "user",
-                "content": f"请分析下面这份简历：\n{resume_text}"
+                "content": f"请分析下面这份简历，并严格按照要求返回 JSON：\n{resume_text}"
             }
         ],
         stream=False,
