@@ -139,9 +139,6 @@ def retrieval_node(state: JobPilotState) -> dict:
                     seen_texts.add(text)
                     all_documents.append(document)
 
-        if not all_documents:
-            return {"error": "没有检索到相关简历内容"}
-
         print("\n===== JD 分项检索结果 =====")
 
         for item in requirement_evidence:

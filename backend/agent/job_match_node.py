@@ -1,39 +1,151 @@
+import json
+import re
 
 from backend.schemas.job_match import (
     RequirementAssessment,
     JobMatchResult,
-    calculate_match_score
+    calculate_match_score,
 )
-
-import json
-import re
 
 from backend.agent.state import JobPilotState
 from backend.services.llm_service import client
-from backend.prompts.prompt_manager import get_prompt
+from backend.prompts.prompt_manager import get_prompt, render_prompt
+
+
+def normalize_evidence_text(text: str) -> str:
+    """
+    统一空白字符，便于验证证据是否来自原始简历文本。
+    不删除标点，不改变实际文字内容。
+    """
+    return re.sub(r"\s+", "", text).casefold()
+
+
+def validate_evidence_source(
+    assessments: list[RequirementAssessment],
+    requirement_evidence: list[dict],
+) -> None:
+    """
+    验证模型提供的证据是否真实存在于对应岗位要求的检索文档中。
+    """
+
+    evidence_map = {}
+
+    for item in requirement_evidence:
+        requirement = item["requirement"]
+        documents = item.get("documents", [])
+
+        source_texts = []
+
+        for document in documents:
+            text = document.get("text", "")
+
+            if isinstance(text, str) and text.strip():
+                source_texts.append(
+                    normalize_evidence_text(text)
+                )
+
+        evidence_map[requirement] = source_texts
+
+    for assessment in assessments:
+        requirement = assessment.requirement
+        source_texts = evidence_map.get(requirement, [])
+
+        for evidence in assessment.evidence:
+            normalized_evidence = normalize_evidence_text(
+                evidence
+            )
+
+            if not normalized_evidence:
+                raise ValueError(
+                    f"岗位要求「{requirement}」存在空证据"
+                )
+
+            if not any(
+                normalized_evidence in source_text
+                for source_text in source_texts
+            ):
+                raise ValueError(
+                    f"岗位要求「{requirement}」的证据"
+                    f"无法在对应简历检索结果中找到：{evidence}"
+                )
 
 
 def job_match_node(state: JobPilotState) -> dict:
     """
     岗位匹配节点：
-    根据每项岗位要求及其对应的简历证据，
-    生成可解释的岗位匹配分析。
+    1. 获取岗位要求及对应简历证据
+    2. 调用 LLM 进行逐项分析
+    3. 校验结构化输出
+    4. 校验证据真实性
+    5. 自动计算岗位匹配分数
+    6. 必要时进行一次 JSON 自动修复
     """
 
     job_description = state.get("job_description", "")
     requirement_evidence = state.get("requirement_evidence", [])
 
-    if not job_description.strip():
+    if not isinstance(job_description, str) or not job_description.strip():
         return {"error": "岗位 JD 不能为空"}
 
-    if not requirement_evidence:
+    if not isinstance(requirement_evidence, list) or not requirement_evidence:
         return {"error": "缺少岗位要求对应的检索证据"}
 
     try:
-        # 按岗位要求组织简历证据
+        # 第一步：检查检索数据结构
+
+        expected_requirements = []
+
+        for item in requirement_evidence:
+
+            if not isinstance(item, dict):
+                raise ValueError("岗位检索数据格式错误")
+
+            requirement = item.get("requirement")
+            documents = item.get("documents", [])
+
+            if not isinstance(requirement, str) or not requirement.strip():
+                raise ValueError("存在无效的岗位要求")
+
+            if not isinstance(documents, list):
+                raise ValueError(
+                    f"岗位要求「{requirement}」的检索结果格式错误"
+                )
+
+            for document in documents:
+                if not isinstance(document, dict):
+                    raise ValueError(
+                        f"岗位要求「{requirement}」存在无效的检索文档"
+                    )
+
+                text = document.get("text")
+
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError(
+                        f"岗位要求「{requirement}」存在无效的证据文本"
+                    )
+
+                score = document.get("score", 0)
+
+                if (
+                        isinstance(score, bool)
+                        or not isinstance(score, (int, float))
+                        or not 0 <= score <= 1
+                ):
+                    raise ValueError(
+                        f"岗位要求「{requirement}」存在无效的相似度分数"
+                    )
+
+            expected_requirements.append(requirement)
+
+        if len(expected_requirements) != len(set(expected_requirements)):
+            raise ValueError("检索结果中存在重复的岗位要求")
+
+        # 第二步：组织检索证据
+
         evidence_context = []
 
         for index, item in enumerate(requirement_evidence, start=1):
+
             requirement = item["requirement"]
             documents = item["documents"]
 
@@ -42,92 +154,62 @@ def job_match_node(state: JobPilotState) -> dict:
             )
 
             if not documents:
-                evidence_context.append("没有检索到相关简历证据")
+                evidence_context.append(
+                    "没有检索到相关简历证据"
+                )
                 continue
 
             for doc_index, document in enumerate(documents, start=1):
+
+                text = document.get("text", "")
+                score = document.get("score", 0)
+
                 evidence_context.append(
-                    f"证据 {doc_index}：{document['text']}"
-                    f"（相似度：{document['score']:.4f}）"
+                    f"证据 {doc_index}：{text}"
+                    f"（相似度：{score:.4f}）"
                 )
 
         context = "\n".join(evidence_context)
 
-        user_prompt = f"""
-请根据候选人的简历证据，分析其与目标岗位的匹配情况。
+        # 第三步：从 Prompt 管理器获取并渲染 User Prompt
 
-【目标岗位 JD】
-{job_description}
+        user_prompt = render_prompt(
+            "job_match_user",
+            job_description=job_description,
+            context=context,
+        )
 
-【按岗位要求组织的简历证据】
-{context}
-
-请严格遵守以下规则：
-
-1. 必须逐项分析岗位要求。
-2. 每项要求只能使用其对应的简历证据进行判断。
-3. 不得把其他岗位要求下的证据直接当作当前要求的证据。
-4. 没有证据支持的能力，必须标记为 none。
-5. 只有技能列表声明，没有项目实践证据，标记为 declared。
-6. 有部分实际实践证据，但不足以完全满足要求，标记为 partial。
-7. 有明确项目实践证据，能够支撑岗位要求，标记为 strong。
-8. 不得编造候选人的技能、经历和项目成果。
-9. 相似度分数只用于检索排序，不能直接作为能力评分。
-10. 必须覆盖所有岗位要求。
-11. 必须根据岗位要求的重要程度分配 weight。
-12. weight 必须是 0 到 1 之间的大于 0 的数字。
-13. 所有岗位要求的 weight 总和必须等于 1。
-14. 核心技术能力和明确的任职必要条件应获得较高权重。
-15. 次要技能和加分项应获得较低权重。
-16. 不得因为候选人具备某项技能，就提高该项岗位要求的权重。
-17. 权重必须根据 JD 本身的重要程度确定，而不是根据候选人的匹配情况确定。
-
-请严格按照以下 JSON 格式返回，不要输出 Markdown 代码块：
-
-{{
-    "assessments": [
-        {{
-            "requirement": "岗位要求原文",
-            "weight": 0.5,
-            "evidence_level": "strong",
-            "evidence": ["对应的简历证据"],
-            "reasoning": "判断理由"
-        }}
-    ],
-    "summary": "整体匹配情况总结"
-}}
-
-注意：
-evidence_level 只能是 strong、partial、declared、none 四种值。
-assessments 中每项岗位要求必须有且只有一个对应评估。
-"""
+        # 第四步：调用 LLM
 
         response = client.chat.completions.create(
             model="deepseek-flash",
             messages=[
                 {
                     "role": "system",
-                    "content": get_prompt("job_match")
+                    "content": get_prompt("job_match"),
                 },
                 {
                     "role": "user",
-                    "content": user_prompt
-                }
+                    "content": user_prompt,
+                },
             ],
             stream=False,
             extra_body={
                 "thinking": {
                     "type": "disabled"
                 }
-            }
+            },
         )
 
         result = response.choices[0].message.content
 
         if not result:
-            return {"error": "AI 没有返回有效的岗位匹配分析"}
+            return {
+                "error": "AI 没有返回有效的岗位匹配分析"
+            }
 
-        # 统一解析和校验函数
+        # 第五步：统一解析和校验函数
+
         def parse_and_validate(raw_result: str) -> JobMatchResult:
 
             cleaned_result = raw_result.strip()
@@ -136,13 +218,13 @@ assessments 中每项岗位要求必须有且只有一个对应评估。
                 r"^```(?:json)?\s*",
                 "",
                 cleaned_result,
-                flags=re.IGNORECASE
+                flags=re.IGNORECASE,
             )
 
             cleaned_result = re.sub(
                 r"\s*```$",
                 "",
-                cleaned_result
+                cleaned_result,
             )
 
             result_data = json.loads(cleaned_result)
@@ -160,23 +242,23 @@ assessments 中每项岗位要求必须有且只有一个对应评估。
                 for item in raw_assessments
             ]
 
-            expected_requirements = [
-                item["requirement"]
-                for item in requirement_evidence
-            ]
-
             actual_requirements = [
                 item.requirement
                 for item in assessments
             ]
 
+            # 检查岗位要求是否完整且唯一
+
             if (
                 set(expected_requirements) != set(actual_requirements)
                 or len(actual_requirements) != len(set(actual_requirements))
+                or len(actual_requirements) != len(expected_requirements)
             ):
                 raise ValueError(
                     "AI 返回的评估项目与岗位要求不一致或存在重复"
                 )
+
+            # 检查权重
 
             total_weight = sum(
                 item.weight for item in assessments
@@ -187,70 +269,68 @@ assessments 中每项岗位要求必须有且只有一个对应评估。
                     f"岗位权重总和不合法：{total_weight}，要求总和为 1"
                 )
 
+            # 验证证据真实性
+
+            validate_evidence_source(
+                assessments,
+                requirement_evidence,
+            )
+
+            # 由 Python 计算分数，不采用模型自行计算的分数
+
             overall_score = calculate_match_score(assessments)
 
             return JobMatchResult(
                 assessments=assessments,
                 overall_score=overall_score,
-                summary=result_data.get("summary", "")
+                summary=result_data.get("summary", ""),
             )
 
-        # 第一次解析
+        # 第六步：第一次解析
+
         try:
+
             match_result = parse_and_validate(result)
 
         except (ValueError, KeyError, TypeError) as first_error:
 
-            print(f"第一次解析失败，准备自动修复：{first_error}")
+            print(
+                f"第一次解析失败，准备自动修复：{first_error}"
+            )
 
-            repair_prompt = f"""
-你是一个 JSON 数据修复助手。
+            # 第七步：从 Prompt 管理器获取并渲染 Repair Prompt
 
-上一次模型返回的数据未通过 Python 校验。
-
-【校验错误】
-{str(first_error)}
-
-【原始模型输出】
-{result}
-
-【必须满足的要求】
-1. 只返回合法 JSON，不要使用 Markdown 代码块。
-2. 顶层必须包含 assessments 和 summary。
-3. assessments 必须覆盖以下所有岗位要求，每项只能出现一次：
-{json.dumps(
-    [item["requirement"] for item in requirement_evidence],
-    ensure_ascii=False
-)}
-4. 每项必须包含 requirement、weight、evidence_level、evidence、reasoning。
-5. weight 必须大于 0 且不超过 1。
-6. 所有 weight 总和必须等于 1。
-7. evidence_level 只能是 strong、partial、declared、none。
-8. 不得编造简历中不存在的证据。
-9. 尽可能保留原始分析结论，只修复不符合要求的部分。
-
-请直接输出修复后的完整 JSON。
-"""
+            repair_prompt = render_prompt(
+                "job_match_repair",
+                first_error=str(first_error),
+                original_result=result,
+                expected_requirements=json.dumps(
+                    expected_requirements,
+                    ensure_ascii=False,
+                ),
+                context=context,
+            )
 
             try:
+
                 repair_response = client.chat.completions.create(
                     model="deepseek-flash",
                     messages=[
                         {
                             "role": "system",
-                            "content": get_prompt("job_match")
+                            "content": get_prompt("job_match"),
                         },
                         {
                             "role": "user",
-                            "content": repair_prompt
-                        }
+                            "content": repair_prompt,
+                        },
                     ],
                     stream=False,
                     extra_body={
                         "thinking": {
                             "type": "disabled"
                         }
-                    }
+                    },
                 )
 
                 repaired_result = (
@@ -262,24 +342,39 @@ assessments 中每项岗位要求必须有且只有一个对应评估。
                         "error": "AI 自动修复失败：没有返回有效内容"
                     }
 
-                match_result = parse_and_validate(repaired_result)
+                # 修复结果必须重新通过全部校验
+
+                match_result = parse_and_validate(
+                    repaired_result
+                )
 
                 print("AI 输出自动修复成功！")
 
-            except (ValueError, KeyError, TypeError) as repair_error:
+
+            except Exception as repair_error:
+
                 return {
+
                     "error": (
-                        f"岗位匹配结果自动修复失败：{str(repair_error)}"
+
+                        f"岗位匹配结果自动修复失败："
+
+                        f"{type(repair_error).__name__}: {str(repair_error)}"
+
                     )
+
                 }
+
+        # 第八步：返回结果
 
         return {
             "job_match_analysis": match_result.summary,
             "job_match_result": match_result.model_dump(mode="json"),
-            "match_score": match_result.overall_score
+            "match_score": match_result.overall_score,
         }
 
     except Exception as e:
+
         return {
             "error": f"岗位匹配分析失败：{str(e)}"
         }
