@@ -1,9 +1,12 @@
+
+from unittest.mock import Mock
+
 from backend.agent.graph import jobpilot_graph
 
-def test_jobpilot_graph():
-    """测试 JobPilot AI LangGraph 工作流"""
 
-    # 模拟用户简历
+def test_jobpilot_graph(monkeypatch):
+    """测试 LangGraph 正常工作流，不请求外部 LLM API。"""
+
     resume_text = """
     姓名：张三
 
@@ -25,7 +28,6 @@ def test_jobpilot_graph():
     实现简历分析、向量检索和岗位匹配。
     """
 
-    # 模拟目标岗位 JD
     job_description = """
     AI 应用开发工程师
 
@@ -37,35 +39,145 @@ def test_jobpilot_graph():
     5. 具备 FastAPI 后端开发能力。
     """
 
-    # 初始化工作流状态
-    initial_state = {
-        "resume_text": resume_text,
-        "job_description": job_description
+    # 1. Mock 简历分析
+    mock_resume_analysis = Mock()
+    mock_resume_analysis.model_dump.return_value = {
+        "candidate_name": "张三",
+        "skills": [
+            {
+                "name": "Python",
+                "status": "evidenced",
+                "evidence": "AI 求职助手项目使用 Python。",
+            },
+            {
+                "name": "PyTorch",
+                "status": "evidenced",
+                "evidence": "图像分类项目使用 PyTorch。",
+            },
+        ],
+        "recommended_positions": [],
+        "missing_information": [],
+        "overall_summary": "具备 Python 和机器学习项目经验。",
     }
 
-    print("\n===== 开始执行 JobPilot LangGraph =====")
+    monkeypatch.setattr(
+        "backend.agent.resume_node.analyze_resume",
+        Mock(return_value=mock_resume_analysis),
+    )
 
-    # 执行工作流
-    result = jobpilot_graph.invoke(initial_state)
-    print("\n===== 工作流错误信息 =====")
-    print(result.get("error", "没有错误信息"))
+    # 2. Mock 向量检索，保留真实 retrieval_node
+    class MockVectorStore:
+        DOCUMENTS = {
+            "AI 应用开发工程师": [],
+            "熟练使用 Python": [
+                "Python、PyTorch、机器学习、深度学习。"
+            ],
+            "熟悉大语言模型 API 调用": [
+                "使用 Python、DeepSeek API、"
+            ],
+            "了解 RAG 技术和向量数据库": [
+                "BGE Embedding 和 FAISS，"
+            ],
+            "有 LangChain 或 LangGraph 使用经验": [
+                "了解 LangChain 和 RAG 技术。"
+            ],
+            "具备 FastAPI 后端开发能力": [],
+        }
 
-    print("\n===== 简历结构化分析 =====")
-    print(result.get("resume_analysis"))
+        def add_texts(self, texts):
+            self.texts = texts
 
-    print("\n===== 简历检索结果 =====")
-    print(result.get("retrieved_documents"))
+        def search(self, query, top_k=3):
+            documents = self.DOCUMENTS.get(query, [])
 
-    print("\n===== 岗位匹配分析 =====")
-    print(result.get("job_match_analysis"))
+            return [
+                {
+                    "text": text,
+                    "score": 0.85,
+                    "index": index,
+                }
+                for index, text in enumerate(documents[:top_k])
+            ]
 
-    print("\n===== 工作流测试结束 =====")
+    monkeypatch.setattr(
+        "backend.agent.retrieval_node.VectorStore",
+        MockVectorStore,
+    )
 
-    # 基础断言
-    assert "resume_analysis" in result
-    assert "retrieved_documents" in result
-    assert "job_match_analysis" in result
+    # 3. Mock 岗位匹配 LLM
+    mock_llm_response = Mock()
+    mock_llm_response.choices = [
+        Mock(
+            message=Mock(
+                content="""{
+                    "assessments": [
+                        {
+                            "requirement": "AI 应用开发工程师",
+                            "weight": 0.1,
+                            "evidence_level": "none",
+                            "evidence": [],
+                            "reasoning": "这是岗位名称，不是具体技能要求。"
+                        },
+                        {
+                            "requirement": "熟练使用 Python",
+                            "weight": 0.18,
+                            "evidence_level": "strong",
+                            "evidence": ["Python、PyTorch、机器学习、深度学习。"],
+                            "reasoning": "简历明确列出 Python 技能。"
+                        },
+                        {
+                            "requirement": "熟悉大语言模型 API 调用",
+                            "weight": 0.18,
+                            "evidence_level": "strong",
+                            "evidence": ["使用 Python、DeepSeek API、"],
+                            "reasoning": "项目经历明确提及 DeepSeek API。"
+                        },
+                        {
+                            "requirement": "了解 RAG 技术和向量数据库",
+                            "weight": 0.18,
+                            "evidence_level": "strong",
+                            "evidence": ["BGE Embedding 和 FAISS，"],
+                            "reasoning": "项目经历包含向量检索相关技术。"
+                        },
+                        {
+                            "requirement": "有 LangChain 或 LangGraph 使用经验",
+                            "weight": 0.18,
+                            "evidence_level": "partial",
+                            "evidence": ["了解 LangChain 和 RAG 技术。"],
+                            "reasoning": "简历只明确说明了解 LangChain。"
+                        },
+                        {
+                            "requirement": "具备 FastAPI 后端开发能力",
+                            "weight": 0.18,
+                            "evidence_level": "none",
+                            "evidence": [],
+                            "reasoning": "简历没有 FastAPI 相关证据。"
+                        }
+                    ],
+                    "summary": "候选人具备一定的 AI 应用开发基础。"
+                }"""
+            )
+        )
+    ]
+
+    mock_create = Mock(return_value=mock_llm_response)
+
+    monkeypatch.setattr(
+        "backend.agent.job_match_node.client.chat.completions.create",
+        mock_create,
+    )
+
+    # 4. 执行真实 LangGraph
+    result = jobpilot_graph.invoke({
+        "resume_text": resume_text,
+        "job_description": job_description,
+    })
+
+    # 5. 验证工作流结果
+    assert "error" not in result
+    assert result["resume_analysis"]["candidate_name"] == "张三"
+    assert len(result["retrieved_documents"]) > 0
     assert result["job_match_analysis"]
 
-if __name__ == "__main__":
-    test_jobpilot_graph()
+    # 确认岗位匹配 LLM 只调用一次
+    assert mock_create.call_count == 1
